@@ -654,6 +654,192 @@ describe("no-loading-flag-reset-outside-finally", () => {
     expect(result.diagnostics).toHaveLength(1);
   });
 
+  const buildSplitIncrementSource = ({
+    claim,
+    helpers = "",
+    guard = "seq === counterRef.current",
+  }: {
+    claim: string;
+    helpers?: string;
+    guard?: string;
+  }) => `import { useRef, useState } from "react";
+     export const usePreview = (id, shouldClaim) => {
+       const [pending, setPending] = useState(false);
+       const counterRef = useRef(0);
+       const otherRef = useRef(0);
+       ${helpers}
+       const start = async () => {
+         ${claim}
+         try { await loadPreview(id); }
+         finally {
+           if (${guard}) setPending(false);
+         }
+       };
+       return { pending, start };
+     };`;
+
+  it.each([
+    "counterRef.current += 1",
+    "++counterRef.current",
+    "counterRef.current++",
+    "counterRef.current = counterRef.current + 1",
+  ])("accepts a token read right after an unconditional %s claim", (increment) => {
+    const result = runRule(
+      noLoadingFlagResetOutsideFinally,
+      buildSplitIncrementSource({
+        claim: `${increment};
+         const seq = counterRef.current;
+         setPending(true);`,
+      }),
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics).toHaveLength(0);
+  });
+
+  it("accepts an ordered guard on a token read right after an unconditional increment", () => {
+    const result = runRule(
+      noLoadingFlagResetOutsideFinally,
+      buildSplitIncrementSource({
+        claim: `counterRef.current += 1;
+         const seq = counterRef.current;
+         setPending(true);`,
+        guard: "seq >= counterRef.current",
+      }),
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics).toHaveLength(0);
+  });
+
+  it.each([
+    [
+      "a plain ref snapshot with no increment",
+      `const seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "a conditional increment",
+      `if (shouldClaim) counterRef.current += 1;
+       const seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "an increment in a different function",
+      `bump();
+       const seq = counterRef.current;
+       setPending(true);`,
+      "const bump = () => { counterRef.current += 1; };",
+    ],
+    [
+      "an increment placed after the loading setter",
+      `setPending(true);
+       counterRef.current += 1;
+       const seq = counterRef.current;`,
+      "",
+    ],
+    [
+      "an increment of a different ref",
+      `otherRef.current += 1;
+       const seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "a prefix increment of a different ref",
+      `++otherRef.current;
+       const seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "a call between the increment and the read",
+      `counterRef.current += 1;
+       notify();
+       const seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "the loading setter and a call between the increment and the read",
+      `counterRef.current += 1;
+       setPending(true);
+       notify();
+       const seq = counterRef.current;`,
+      "",
+    ],
+    [
+      "an increment that is not a step of one",
+      `counterRef.current += 0;
+       const seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "an increment that adds zero",
+      `counterRef.current = counterRef.current + 0;
+       const seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "an assignment from a different ref plus one",
+      `counterRef.current = otherRef.current + 1;
+       const seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "an assignment that multiplies by one",
+      `counterRef.current = counterRef.current * 1;
+       const seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "a nullish assignment of the counter plus one",
+      `counterRef.current ??= counterRef.current + 1;
+       const seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "a read that is not the first declarator",
+      `counterRef.current += 1;
+       const before = notify(), seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "a first declarator that overwrites the counter",
+      `counterRef.current += 1;
+       const before = (counterRef.current = 0), seq = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "a destructured read of the counter",
+      `counterRef.current += 1;
+       const { valueOf: seq } = counterRef.current;
+       setPending(true);`,
+      "",
+    ],
+    [
+      "another function overwriting the counter",
+      `counterRef.current += 1;
+       const seq = counterRef.current;
+       setPending(true);`,
+      "const reset = () => { counterRef.current = 0; };",
+    ],
+  ])("still flags a ref snapshot claimed by %s", (_label, claim, helpers) => {
+    const result = runRule(
+      noLoadingFlagResetOutsideFinally,
+      buildSplitIncrementSource({ claim, helpers }),
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics).toHaveLength(1);
+  });
+
   it.each(["curated", "upstream"])(
     "requires a verified React provider for a split request generation in %s mode",
     (portedRuleMode) => {

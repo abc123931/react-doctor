@@ -3301,6 +3301,49 @@ const isInactiveResetBackedInvalidation = (
   return false;
 };
 
+const findSplitIncrementClaim = (
+  tokenSymbol: ReturnType<ScopeAnalysis["symbolFor"]>,
+  refKey: string,
+  context: RuleContext,
+): EsTreeNode | null => {
+  const tokenDeclarator = tokenSymbol?.declarationNode;
+  const tokenDeclaration = tokenDeclarator?.parent;
+  const block = tokenDeclaration?.parent;
+  if (
+    !isNodeOfType(tokenDeclarator, "VariableDeclarator") ||
+    tokenDeclarator.id !== tokenSymbol?.bindingIdentifier ||
+    !isNodeOfType(tokenDeclaration, "VariableDeclaration") ||
+    tokenDeclaration.declarations[0] !== tokenDeclarator ||
+    !isNodeOfType(block, "BlockStatement")
+  ) {
+    return null;
+  }
+  const precedingStatement =
+    block.body[block.body.findIndex((statement) => statement === tokenDeclaration) - 1];
+  const increment = isNodeOfType(precedingStatement, "ExpressionStatement")
+    ? stripParenExpression(precedingStatement.expression)
+    : null;
+  const isStepOfOne = (node: EsTreeNode): boolean => {
+    const step = stripParenExpression(node);
+    return isNodeOfType(step, "Literal") && step.value === 1;
+  };
+  const isSameRef = (node: EsTreeNode): boolean =>
+    serializeReferenceKey({ node, scopes: context.scopes }) === refKey;
+  if (isNodeOfType(increment, "UpdateExpression")) {
+    return increment.operator === "++" && isSameRef(increment.argument) ? increment : null;
+  }
+  if (!isNodeOfType(increment, "AssignmentExpression") || !isSameRef(increment.left)) return null;
+  if (increment.operator === "+=") return isStepOfOne(increment.right) ? increment : null;
+  const sum = stripParenExpression(increment.right);
+  return increment.operator === "=" &&
+    isNodeOfType(sum, "BinaryExpression") &&
+    sum.operator === "+" &&
+    isSameRef(sum.left) &&
+    isStepOfOne(sum.right)
+    ? increment
+    : null;
+};
+
 const findOwnershipClaim = (
   comparison: AsyncOwnershipComparison,
   functionNode: EsTreeNode,
@@ -3362,7 +3405,20 @@ const findOwnershipClaim = (
     });
     return isPaired;
   };
-  if (comparison.isOrdered && !isNodeOfType(tokenInitializer, "UpdateExpression")) return null;
+  const isRefSnapshot = Boolean(
+    tokenInitializer &&
+    getReactRefCurrent(tokenInitializer, context) &&
+    serializeReferenceKey({ node: tokenInitializer, scopes: context.scopes }) === refKey,
+  );
+  const splitIncrementClaim = isRefSnapshot
+    ? findSplitIncrementClaim(tokenSymbol, refKey, context)
+    : null;
+  if (
+    comparison.isOrdered &&
+    !isNodeOfType(tokenInitializer, "UpdateExpression") &&
+    !splitIncrementClaim
+  )
+    return null;
   if (
     tokenInitializer &&
     isNodeOfType(tokenInitializer, "UpdateExpression") &&
@@ -3371,11 +3427,8 @@ const findOwnershipClaim = (
   ) {
     candidates.push(tokenInitializer);
   }
-  if (
-    tokenInitializer &&
-    getReactRefCurrent(tokenInitializer, context) &&
-    serializeReferenceKey({ node: tokenInitializer, scopes: context.scopes }) === refKey
-  ) {
+  if (splitIncrementClaim) candidates.push(splitIncrementClaim);
+  if (tokenInitializer && isRefSnapshot) {
     const singleFlightClaim = findSingleFlightSnapshotClaim(
       tokenInitializer,
       functionNode,
